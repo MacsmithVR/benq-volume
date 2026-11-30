@@ -48,6 +48,28 @@ Genera `BenQVolumen.exe` en la misma carpeta.
 - Si usas software de teclado (iCUE, G Hub…) que gestiona la rueda por su cuenta,
   puede que las teclas de volumen no lleguen a la app.
 
+## Limitaciones: modos de audio (Escenario)
+
+Los modos de sonido del menú (En directo/POP, Cine, Diálogos/Voz, Juego, Rock/Fiesta)
+**no parecen controlables por DDC/CI** en el EX2780Q:
+
+- MCCS no define ningún código estándar para modos o ecualizador de audio, y el monitor
+  tampoco declara agudos/graves (`0x8F`/`0x91`).
+- Se probaron los códigos propios de BenQ con más de dos valores declarados
+  (`EA` = 0/1/3, `F2` = 0x14, `E9` = 1, `F8` = 0x0A, `F0` = 1): ninguno cambió el modo.
+  El resto (`E2`, `E3`, `E7`, `E8`, `EF`, `F1`, `F4`–`F7`) solo admite 00/01.
+- Estos códigos no se pueden leer: el monitor devuelve la respuesta de la consulta anterior.
+
+Capabilities del monitor:
+
+```
+vcp(02 04 05 08 0B 0C 10 12 14(04 05 08 0B) 16 18 1A 52 60(0F 10 11 12) 62 86(01 02 05) 87
+8D(01 02) AC AE B2 B6 C0 C6 C8 C9 CA(01 02) CC(...) D6(01 05) D8 DC(00 03 0B 0C 0E 0F 10 11 12 13 14)
+DF E2(00 01) E3(00 01) E7(00 01) E8(00 01) E9(00 01 02 03) EA(00 01 02 03 04 05) EF(00 01)
+F0(00 01 02) F1(00 01) F2(14 28 3C 50 64) F4(00 01) F5(00 01) F6(00 01) F7(00 01) F8(00 0A 14 1E) F9)
+mccs_ver(2.2)
+```
+
 ## Adaptarlo a otro monitor
 
 En `BenQVolumen.cs` cambia `MonitorTag` (código de fabricante del EDID, p. ej. `DEL`, `GSM`, `AUS`)
