@@ -14,12 +14,35 @@ Pequeña app de bandeja del sistema que captura las teclas de volumen del teclad
 (rueda, subir/bajar y silencio) y las envía al monitor en lugar de a Windows.
 
 - **Automático** (por defecto): solo actúa cuando la salida de audio predeterminada de
-  Windows es el BenQ. Con otra salida (auriculares, etc.) la rueda controla Windows como siempre.
+  Windows es el BenQ **o la tele** (ver más abajo). Con otra salida (auriculares, etc.) la
+  rueda controla Windows como siempre.
 - **Siempre**: la rueda siempre controla el monitor.
 - **Desactivado**: la rueda vuelve a controlar Windows.
 - Indicador en pantalla (OSD) con el nivel, nítido con cualquier escalado de Windows.
 - Opción **Iniciar con Windows** en el menú del icono.
 - Busca el monitor por su identificador EDID (`BNQ`), así que da igual el orden de las pantallas.
+
+### Tele TCL (Google TV) por la red
+
+La tele TCL (que Windows llama «Beyond TV») **no responde a DDC/CI**, así que se controla con
+el protocolo **Android TV Remote v2**, el mismo que usa la app mando de Google TV
+(`TeleRemote.cs`). No necesita ADB.
+
+- Menú del icono → **Emparejar tele…**: pide la IP de la tele y el código de 6 caracteres que
+  aparece en pantalla. Solo hace falta una vez.
+- Cuando la salida de audio de Windows es la tele, la app mantiene una conexión abierta (puerto
+  6466). La rueda envía pulsaciones de subir/bajar (1 paso de 100 por clic) y la tecla de
+  silencio envía el silencio de la tele. El OSD muestra el nivel que informa la propia tele.
+- Si la tele no responde (apagada, otra IP…), la rueda vuelve a controlar Windows y se reintenta
+  cada 10 s.
+- La IP se guarda en `HKCU\Software\BenQVolumen\TvHost`. Conviene reservarla en el router; si
+  cambia, basta con volver a emparejar.
+- El certificado de cliente al que va ligado el emparejamiento está en el almacén de
+  certificados del usuario (Personal), con el nombre «BenQVolumen - mando de la tele».
+- Fijar el volumen a un valor concreto (mensaje `RemoteSetVolumeLevel`) no es fiable en esta
+  tele, por eso solo se envían pulsaciones.
+
+Para otra tele cambia `TvMonitorTag` (identificador EDID) y `TvAudioTag` en `BenQVolumen.cs`.
 
 ### Compilar
 

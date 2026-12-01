@@ -1,7 +1,8 @@
 // BenQVolumen: redirige las teclas/rueda de volumen del teclado al altavoz interno del
-// monitor BenQ (DDC/CI, VCP 0x62 volumen y 0x8D silencio).
-// En modo Automatico solo actua cuando la salida de audio predeterminada de Windows es el BenQ;
-// con otra salida (p. ej. los auriculares) la rueda sigue controlando Windows como siempre.
+// monitor BenQ (DDC/CI, VCP 0x62 volumen y 0x8D silencio) o al de la tele (Android TV Remote,
+// ver TeleRemote.cs).
+// En modo Automatico solo actua cuando la salida de audio predeterminada de Windows es el BenQ
+// o la tele; con otra salida (p. ej. los auriculares) la rueda sigue controlando Windows como siempre.
 // Compilar con build.ps1 (C# 5, csc de .NET Framework).
 using System;
 using System.Drawing;
@@ -47,14 +48,18 @@ static class Program
 }
 
 enum Mode { Auto, Always, Off }
+enum Target { None, Benq, Tv }
 
 class App
 {
-    const string MonitorTag = "BNQ";   // fabricante en el EDID
-    const string AudioTag = "BenQ";    // nombre de la salida de audio
-    const int Step = 1;                // pasos de 0..50 => 2 % por "clic" de rueda
+    const string MonitorTag = "BNQ";        // fabricante en el EDID
+    const string AudioTag = "BenQ";         // nombre de la salida de audio
+    const string TvMonitorTag = "XXX2851";  // identificador EDID de la tele TCL ("Beyond TV")
+    const string TvAudioTag = "Beyond TV";  // nombre de la salida de audio de la tele
+    const int Step = 1;                     // pasos de 0..50 => 2 % por "clic" de rueda (tele: 1 de 100)
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     const string RunName = "BenQVolumen";
+    const string SettingsKey = @"Software\BenQVolumen";
 
     readonly NotifyIcon tray;
     readonly Osd osd;
@@ -64,13 +69,23 @@ class App
     IntPtr hook;
     int ticks;
     readonly AutoResetEvent signal = new AutoResetEvent(false);
-    readonly ToolStripMenuItem miAuto, miAlways, miOff, miStartup;
+    readonly ToolStripMenuItem miAuto, miAlways, miOff, miStartup, miTv;
 
     volatile bool active;
-    volatile bool benqIsDefault;
+    volatile Target target;
+    volatile bool benqIsDefault, tvIsDefault;
     Mode mode = Mode.Auto;
     int pending;
     int muteReq;
+    int connectReq;
+
+    // Tele
+    volatile AtvRemote tv;
+    volatile bool tvOk = true;          // false tras fallar la conexión: la rueda vuelve a Windows
+    DateTime tvNextTry = DateTime.MinValue;
+    DateTime tvLastAction = DateTime.MinValue;
+    Rectangle tvArea = Screen.PrimaryScreen.WorkingArea;
+    float tvScale = 1f;
 
     IntPtr phys = IntPtr.Zero;
     Rectangle benqArea = Screen.PrimaryScreen.WorkingArea;
@@ -84,14 +99,17 @@ class App
         osd = new Osd();
 
         var menu = new ContextMenuStrip();
-        miAuto = new ToolStripMenuItem("Automático (solo si el audio sale por el BenQ)", null, delegate { SetMode(Mode.Auto); });
+        miAuto = new ToolStripMenuItem("Automático (según la salida de audio: BenQ o tele)", null, delegate { SetMode(Mode.Auto); });
         miAlways = new ToolStripMenuItem("Siempre controlar el BenQ", null, delegate { SetMode(Mode.Always); });
         miOff = new ToolStripMenuItem("Desactivado (rueda = Windows)", null, delegate { SetMode(Mode.Off); });
+        miTv = new ToolStripMenuItem("Emparejar tele…", null, delegate { PairTv(); });
         miStartup = new ToolStripMenuItem("Iniciar con Windows", null, delegate { ToggleStartup(); });
         miStartup.Checked = IsStartupEnabled();
         menu.Items.Add(miAuto);
         menu.Items.Add(miAlways);
         menu.Items.Add(miOff);
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add(miTv);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(miStartup);
         menu.Items.Add(new ToolStripSeparator());
@@ -106,6 +124,9 @@ class App
         {
             if (e.Button == MouseButtons.Left) ShowCurrentAsync();
         };
+
+        string host = LoadTvHost();
+        if (host != null) UseTv(host);
 
         audioTimer = new System.Windows.Forms.Timer();
         audioTimer.Interval = 2000;
@@ -144,7 +165,15 @@ class App
 
     void RecomputeActive()
     {
-        active = mode == Mode.Always || (mode == Mode.Auto && benqIsDefault);
+        Target t = Target.None;
+        if (mode == Mode.Always) t = Target.Benq;
+        else if (mode == Mode.Auto)
+        {
+            if (benqIsDefault) t = Target.Benq;
+            else if (tvIsDefault && tv != null && tvOk) t = Target.Tv;
+        }
+        target = t;
+        active = t != Target.None;
     }
 
     void UpdateMenu()
@@ -152,17 +181,29 @@ class App
         miAuto.Checked = mode == Mode.Auto;
         miAlways.Checked = mode == Mode.Always;
         miOff.Checked = mode == Mode.Off;
-        string state = active ? "rueda → BenQ" : "rueda → Windows";
+        var t = tv;
+        miTv.Text = t == null ? "Emparejar tele…" : "Emparejar tele… (" + t.Host + (t.Connected ? ", conectada)" : ")");
+        string state = target == Target.Benq ? "rueda → BenQ" : target == Target.Tv ? "rueda → tele" : "rueda → Windows";
         SetTip("BenQ Volumen (" + state + ")");
     }
 
     void RefreshAudio()
     {
-        bool before = active;
+        Target before = target;
         string name = AudioDefault.GetDefaultOutputName();
         benqIsDefault = name != null && name.IndexOf(AudioTag, StringComparison.OrdinalIgnoreCase) >= 0;
+        tvIsDefault = name != null && name.IndexOf(TvAudioTag, StringComparison.OrdinalIgnoreCase) >= 0;
+        // Con el audio en la tele se mantiene la conexión abierta, para que la primera
+        // pulsación no tenga que esperar al saludo; si falla se reintenta cada 10 s.
+        var t = tv;
+        if (mode == Mode.Auto && tvIsDefault && t != null && !t.Connected && DateTime.Now >= tvNextTry)
+        {
+            tvNextTry = DateTime.Now.AddSeconds(10);
+            Interlocked.Exchange(ref connectReq, 1);
+            signal.Set();
+        }
         RecomputeActive();
-        if (before != active) UpdateMenu();
+        if (before != target) UpdateMenu();
     }
 
     void SetTip(string t)
@@ -210,13 +251,153 @@ class App
 
     void Apply()
     {
-        if (!EnsureMonitor()) return;
-        uint cur, max, mute, mmax;
+        if (Interlocked.Exchange(ref connectReq, 0) == 1) EnsureTv();
 
         bool toggleMute = Interlocked.Exchange(ref muteReq, 0) == 1;
         int delta = Interlocked.Exchange(ref pending, 0);
         bool show = showRequested; showRequested = false;
         if (!toggleMute && delta == 0 && !show) return;
+
+        if (target == Target.Tv) ApplyTv(delta, toggleMute, show);
+        else ApplyBenq(delta, toggleMute);
+    }
+
+    // ---------- Tele (Android TV Remote) ----------
+    void UseTv(string host)
+    {
+        var old = tv;
+        if (old != null) old.Close();
+        var t = new AtvRemote(host);
+        t.VolumeChanged = OnTvVolume;
+        tvOk = true;
+        tvNextTry = DateTime.MinValue;
+        tv = t;
+    }
+
+    bool EnsureTv()
+    {
+        var t = tv;
+        if (t == null) return false;
+        if (t.Connected) return true;
+        bool ok;
+        try { ok = t.Connect(2500); }
+        catch (Exception ex) { Program.LogError(ex); ok = false; }
+        if (ok)
+        {
+            IntPtr hm; Rectangle area; float sc;
+            if (FindMonitor(TvMonitorTag, out hm, out area, out sc)) { tvArea = area; tvScale = sc; }
+        }
+        else tvNextTry = DateTime.Now.AddSeconds(10);
+        tvOk = ok;
+        ui.Post(delegate { RecomputeActive(); UpdateMenu(); }, null);
+        return ok;
+    }
+
+    void ApplyTv(int delta, bool toggleMute, bool show)
+    {
+        if (!EnsureTv()) return;
+        var t = tv;
+        try
+        {
+            // Como Windows, subir/bajar quita el silencio: lo hace la propia tele.
+            if (toggleMute) Keys(t, AtvRemote.KeyVolumeMute, 1);
+            if (delta != 0) Keys(t, delta > 0 ? AtvRemote.KeyVolumeUp : AtvRemote.KeyVolumeDown, Math.Abs(delta));
+            // Tras una tecla, el OSD lo pinta el aviso de volumen que manda la tele (OnTvVolume).
+            if (show && !toggleMute && delta == 0 && t.Level >= 0) ShowTv(t.Level, t.Max, t.Muted);
+        }
+        catch (Exception ex)
+        {
+            Program.LogError(ex);
+            t.Close();
+        }
+    }
+
+    void Keys(AtvRemote t, int key, int times)
+    {
+        for (int i = 0; i < times; i++)
+        {
+            t.SendKey(key);
+            tvLastAction = DateTime.Now;
+            Thread.Sleep(30);
+        }
+    }
+
+    // Llega desde el hilo lector de la conexión cada vez que cambia el volumen de la tele.
+    void OnTvVolume(int level, int max, bool muted)
+    {
+        // Solo los cambios provocados desde aquí; los del mando ya los muestra la tele.
+        if ((DateTime.Now - tvLastAction).TotalMilliseconds > 2000) return;
+        ShowTv(level, max, muted);
+    }
+
+    void ShowTv(int v, int m, bool mu)
+    {
+        Rectangle area = tvArea; float sc = tvScale;
+        ui.Post(delegate
+        {
+            osd.ShowValue(v, m, mu, area, sc, "Altavoz tele");
+            SetTip("Tele: " + (mu ? "silenciada" : v + " / " + m));
+        }, null);
+    }
+
+    void PairTv()
+    {
+        var old = tv;
+        string host = InputBox.Ask("Emparejar tele", "Dirección IP de la tele (Google TV / Android TV):",
+            old != null ? old.Host : (LoadTvHost() ?? ""));
+        if (string.IsNullOrEmpty(host)) return;
+        host = host.Trim();
+        miTv.Enabled = false;
+        var th = new Thread(delegate()
+        {
+            string error = null;
+            try
+            {
+                AtvRemote.Pair(host, delegate
+                {
+                    string pin = null;
+                    ui.Send(delegate { pin = InputBox.Ask("Emparejar tele", "Escribe el código de 6 caracteres que muestra la tele:", ""); }, null);
+                    return pin;
+                });
+            }
+            catch (OperationCanceledException) { error = ""; }
+            catch (Exception ex) { Program.LogError(ex); error = ex.Message; }
+            ui.Post(delegate
+            {
+                miTv.Enabled = true;
+                if (error == null)
+                {
+                    SaveTvHost(host);
+                    UseTv(host);
+                    RefreshAudio();
+                    UpdateMenu();
+                    MessageBox.Show("Tele emparejada. Cuando el audio de Windows salga por la tele, la rueda controlará su volumen.", "BenQ Volumen");
+                }
+                else if (error != "")
+                    MessageBox.Show("No se pudo emparejar con la tele:\n" + error, "BenQ Volumen", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }, null);
+        });
+        th.IsBackground = true;
+        th.Start();
+    }
+
+    static string LoadTvHost()
+    {
+        using (var k = Registry.CurrentUser.OpenSubKey(SettingsKey))
+            return k == null ? null : k.GetValue("TvHost") as string;
+    }
+
+    static void SaveTvHost(string host)
+    {
+        using (var k = Registry.CurrentUser.CreateSubKey(SettingsKey))
+            k.SetValue("TvHost", host);
+    }
+
+    // ---------- BenQ (DDC/CI) ----------
+    void ApplyBenq(int delta, bool toggleMute)
+    {
+        if (!EnsureMonitor()) return;
+        uint cur, max, mute, mmax;
 
         if (!Get(0x8D, out mute, out mmax))
         {
@@ -258,7 +439,7 @@ class App
         int v = (int)cur, m = (int)max; bool mu = muted; Rectangle area = benqArea; float sc = benqScale;
         ui.Post(delegate
         {
-            osd.ShowValue(v, m, mu, area, sc);
+            osd.ShowValue(v, m, mu, area, sc, "Altavoz BenQ");
             SetTip("BenQ: " + (mu ? "silenciado" : v + " / " + m));
         }, null);
     }
@@ -278,8 +459,26 @@ class App
     bool EnsureMonitor()
     {
         if (phys != IntPtr.Zero) return true;
-        IntPtr found = IntPtr.Zero;
-        Rectangle area = Rectangle.Empty;
+        IntPtr hm; Rectangle area; float sc;
+        if (!FindMonitor(MonitorTag, out hm, out area, out sc)) return false;
+        uint n;
+        if (Native.GetNumberOfPhysicalMonitorsFromHMONITOR(hm, out n) && n > 0)
+        {
+            var arr = new Native.PHYSICAL_MONITOR[n];
+            if (Native.GetPhysicalMonitorsFromHMONITOR(hm, n, arr))
+            {
+                phys = arr[0].h;
+                for (int k = 1; k < arr.Length; k++) Native.DestroyPhysicalMonitor(arr[k].h);
+            }
+        }
+        benqArea = area; benqScale = sc;
+        return phys != IntPtr.Zero;
+    }
+
+    // Busca la pantalla cuyo identificador EDID contiene tag (da igual el orden de las pantallas).
+    static bool FindMonitor(string tag, out IntPtr hmon, out Rectangle area, out float scale)
+    {
+        IntPtr fh = IntPtr.Zero; Rectangle fa = Rectangle.Empty; float fs = 1f;
         Native.EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, delegate(IntPtr hm, IntPtr hdc, IntPtr rc, IntPtr p)
         {
             var mi = new Native.MONITORINFOEX();
@@ -289,30 +488,20 @@ class App
             dd.cb = Marshal.SizeOf(typeof(Native.DISPLAY_DEVICE));
             for (uint i = 0; Native.EnumDisplayDevices(mi.szDevice, i, ref dd, 1 /*EDD_GET_DEVICE_INTERFACE_NAME*/); i++)
             {
-                if (dd.DeviceID != null && dd.DeviceID.IndexOf(MonitorTag, StringComparison.OrdinalIgnoreCase) >= 0)
+                if (dd.DeviceID != null && dd.DeviceID.IndexOf(tag, StringComparison.OrdinalIgnoreCase) >= 0)
                 {
-                    uint n;
-                    if (Native.GetNumberOfPhysicalMonitorsFromHMONITOR(hm, out n) && n > 0)
-                    {
-                        var arr = new Native.PHYSICAL_MONITOR[n];
-                        if (Native.GetPhysicalMonitorsFromHMONITOR(hm, n, arr))
-                        {
-                            found = arr[0].h;
-                            for (int k = 1; k < arr.Length; k++) Native.DestroyPhysicalMonitor(arr[k].h);
-                            area = Rectangle.FromLTRB(mi.rcWork.L, mi.rcWork.T, mi.rcWork.R, mi.rcWork.B);
-                            uint dx, dy;
-                            try { if (Native.GetDpiForMonitor(hm, 0 /*MDT_EFFECTIVE_DPI*/, out dx, out dy) == 0) benqScale = dx / 96f; } catch { }
-                        }
-                    }
+                    fh = hm;
+                    fa = Rectangle.FromLTRB(mi.rcWork.L, mi.rcWork.T, mi.rcWork.R, mi.rcWork.B);
+                    uint dx, dy;
+                    try { if (Native.GetDpiForMonitor(hm, 0 /*MDT_EFFECTIVE_DPI*/, out dx, out dy) == 0) fs = dx / 96f; } catch { }
                     return false;
                 }
                 dd.cb = Marshal.SizeOf(typeof(Native.DISPLAY_DEVICE));
             }
             return true;
         }, IntPtr.Zero);
-        phys = found;
-        if (!area.IsEmpty) benqArea = area;
-        return phys != IntPtr.Zero;
+        hmon = fh; area = fa; scale = fs;
+        return fh != IntPtr.Zero;
     }
 
     // ---------- Inicio con Windows ----------
@@ -335,6 +524,8 @@ class App
     void Exit()
     {
         if (hook != IntPtr.Zero) Native.UnhookWindowsHookEx(hook);
+        var t = tv;
+        if (t != null) t.Close();
         tray.Visible = false;
         tray.Dispose();
         Application.Exit();
@@ -367,6 +558,7 @@ class Osd : Form
 {
     int val, max = 1;
     bool muted;
+    string title = "";
     float s = 1f; // escala DPI del monitor donde se muestra
     readonly System.Windows.Forms.Timer hideTimer;
 
@@ -406,9 +598,9 @@ class Osd : Form
 
     int S(float px) { return (int)Math.Round(px * s); }
 
-    public void ShowValue(int v, int m, bool mu, Rectangle area, float scale)
+    public void ShowValue(int v, int m, bool mu, Rectangle area, float scale, string caption)
     {
-        val = v; max = Math.Max(1, m); muted = mu; s = scale;
+        val = v; max = Math.Max(1, m); muted = mu; s = scale; title = caption;
         int w = S(280), h = S(64);
         Bounds = new Rectangle(area.Left + (area.Width - w) / 2, area.Bottom - h - S(48), w, h);
         if (!Visible) Show();
@@ -425,7 +617,7 @@ class Osd : Form
         using (var f = new Font("Segoe UI", 14f * s, GraphicsUnit.Pixel))
         using (var fb = new Font("Segoe UI Semibold", 14f * s, GraphicsUnit.Pixel))
         {
-            g.DrawString("Altavoz BenQ", f, Brushes.Gainsboro, S(16), S(10));
+            g.DrawString(title, f, Brushes.Gainsboro, S(16), S(10));
             string right = muted ? "Silenciado" : val.ToString();
             var sz = g.MeasureString(right, fb);
             g.DrawString(right, fb, Brushes.White, Width - S(16) - sz.Width, S(10));
@@ -435,6 +627,32 @@ class Osd : Form
         int w = (int)(track.Width * (double)val / max);
         var fill = muted ? Color.FromArgb(120, 120, 120) : Color.FromArgb(139, 92, 246);
         using (var b = new SolidBrush(fill)) g.FillRectangle(b, track.X, track.Y, w, track.Height);
+    }
+}
+
+// ---------- Cuadro de texto sencillo ----------
+static class InputBox
+{
+    public static string Ask(string caption, string text, string value)
+    {
+        using (var f = new Form())
+        {
+            f.Text = caption;
+            f.FormBorderStyle = FormBorderStyle.FixedDialog;
+            f.MinimizeBox = false; f.MaximizeBox = false;
+            f.StartPosition = FormStartPosition.CenterScreen;
+            f.TopMost = true;
+            f.AutoScaleMode = AutoScaleMode.Dpi;
+            f.ClientSize = new Size(360, 110);
+            var lbl = new Label { Text = text, Left = 12, Top = 12, Width = 336, Height = 20 };
+            var box = new TextBox { Text = value, Left = 12, Top = 36, Width = 336 };
+            var ok = new Button { Text = "Aceptar", DialogResult = DialogResult.OK, Left = 192, Top = 72, Width = 75 };
+            var cancel = new Button { Text = "Cancelar", DialogResult = DialogResult.Cancel, Left = 273, Top = 72, Width = 75 };
+            f.Controls.AddRange(new Control[] { lbl, box, ok, cancel });
+            f.AcceptButton = ok; f.CancelButton = cancel;
+            f.Shown += delegate { f.Activate(); box.Focus(); box.SelectAll(); };
+            return f.ShowDialog() == DialogResult.OK ? box.Text : null;
+        }
     }
 }
 
