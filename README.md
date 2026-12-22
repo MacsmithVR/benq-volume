@@ -42,6 +42,22 @@ el protocolo **Android TV Remote v2**, el mismo que usa la app mando de Google T
 - Fijar el volumen a un valor concreto (mensaje `RemoteSetVolumeLevel`) no es fiable en esta
   tele, por eso solo se envían pulsaciones.
 
+### Escuchar la tele en el PC (Bluetooth)
+
+El PC puede hacer de altavoz Bluetooth de la tele (`TvAudio.cs`), también con los canales de TDT.
+Es independiente de lo anterior: aquí el sonido va de la tele al PC.
+
+- La tele tiene que estar vinculada con el PC por Bluetooth, con el nombre «Tele»
+  (`TvBluetoothName` en `BenQVolumen.cs`).
+- Menú del icono → **Escuchar la tele en el PC**: conecta y desconecta. Mientras está marcado,
+  si se corta reintenta cada 20 s.
+- **Ctrl + rueda** y **Ctrl + silencio** van directamente a la tele por la red (1 paso de 100 por
+  clic, igual que arriba) y mueven su volumen Bluetooth, que es aparte del de sus altavoces.
+  Si la tele no está emparejada por red, ajustan su canal en el mezclador de Windows (2 % por clic).
+  Sin Ctrl, la rueda funciona como siempre. Si no se está escuchando la tele, Ctrl no cambia nada.
+- Al abrir la app empieza desconectado a propósito, porque al conectarse la tele deja de sonar por
+  sus altavoces. Para que arranque ya conectada: `BenQVolumen.exe /tele`.
+
 Para otra tele cambia `TvMonitorTag` (identificador EDID) y `TvAudioTag` en `BenQVolumen.cs`.
 
 ### Compilar
@@ -66,7 +82,7 @@ Genera `BenQVolumen.exe` en la misma carpeta.
 
 ## Requisitos
 
-- Windows 10/11.
+- Windows 10/11 (para escuchar la tele por Bluetooth, Windows 10 2004 o posterior).
 - **DDC/CI activado** en el menú OSD del monitor.
 - Si usas software de teclado (iCUE, G Hub…) que gestiona la rueda por su cuenta,
   puede que las teclas de volumen no lleguen a la app.

@@ -3,6 +3,7 @@
 // ver TeleRemote.cs).
 // En modo Automatico solo actua cuando la salida de audio predeterminada de Windows es el BenQ
 // o la tele; con otra salida (p. ej. los auriculares) la rueda sigue controlando Windows como siempre.
+// Ademas puede recibir el sonido de la tele por Bluetooth; Ctrl + rueda ajusta entonces el volumen de la tele (TvAudio.cs).
 // Compilar con build.ps1 (C# 5, csc de .NET Framework).
 using System;
 using System.Drawing;
@@ -15,7 +16,7 @@ using Microsoft.Win32;
 static class Program
 {
     [STAThread]
-    static void Main()
+    static void Main(string[] args)
     {
         bool created;
         using (var mtx = new Mutex(true, "BenQVolumen_SingleInstance", out created))
@@ -28,7 +29,8 @@ static class Program
             Application.ThreadException += delegate(object s, ThreadExceptionEventArgs e) { LogError(e.Exception); };
             AppDomain.CurrentDomain.UnhandledException += delegate(object s, UnhandledExceptionEventArgs e) { LogError(e.ExceptionObject as Exception); };
             Application.EnableVisualStyles();
-            var app = new App();
+            // /tele: arranca ya escuchando la tele por Bluetooth.
+            var app = new App(Array.IndexOf(args, "/tele") >= 0);
             Application.Run();
             GC.KeepAlive(app);
         }
@@ -56,6 +58,8 @@ class App
     const string AudioTag = "BenQ";         // nombre de la salida de audio
     const string TvMonitorTag = "XXX2851";  // identificador EDID de la tele TCL ("Beyond TV")
     const string TvAudioTag = "Beyond TV";  // nombre de la salida de audio de la tele
+    const string TvBluetoothName = "Tele";  // nombre Bluetooth de la tele, vinculada en Windows
+    const int TvPcStep = 2;                 // % por "clic" con Ctrl + rueda si la tele no está emparejada por red
     const int Step = 1;                     // pasos de 0..50 => 2 % por "clic" de rueda (tele: 1 de 100)
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     const string RunName = "BenQVolumen";
@@ -69,7 +73,7 @@ class App
     IntPtr hook;
     int ticks;
     readonly AutoResetEvent signal = new AutoResetEvent(false);
-    readonly ToolStripMenuItem miAuto, miAlways, miOff, miStartup, miTv;
+    readonly ToolStripMenuItem miAuto, miAlways, miOff, miStartup, miTv, miListen;
 
     volatile bool active;
     volatile Target target;
@@ -87,12 +91,17 @@ class App
     Rectangle tvArea = Screen.PrimaryScreen.WorkingArea;
     float tvScale = 1f;
 
+    // Sonido de la tele en el PC (Bluetooth)
+    readonly TvReceiver receiver;
+    volatile bool listening;            // conectada: Ctrl + rueda es para la tele
+    int tvPcPending, tvPcMuteReq;
+
     IntPtr phys = IntPtr.Zero;
     Rectangle benqArea = Screen.PrimaryScreen.WorkingArea;
     float benqScale = 1f;
     int lastVolume = 0, lastMax = 50; // último volumen leído sin silencio
 
-    public App()
+    public App(bool listen)
     {
         ui = new WindowsFormsSynchronizationContext();
         SynchronizationContext.SetSynchronizationContext(ui);
@@ -103,12 +112,14 @@ class App
         miAlways = new ToolStripMenuItem("Siempre controlar el BenQ", null, delegate { SetMode(Mode.Always); });
         miOff = new ToolStripMenuItem("Desactivado (rueda = Windows)", null, delegate { SetMode(Mode.Off); });
         miTv = new ToolStripMenuItem("Emparejar tele…", null, delegate { PairTv(); });
+        miListen = new ToolStripMenuItem("", null, delegate { receiver.SetEnabled(!receiver.Enabled); UpdateMenu(); });
         miStartup = new ToolStripMenuItem("Iniciar con Windows", null, delegate { ToggleStartup(); });
         miStartup.Checked = IsStartupEnabled();
         menu.Items.Add(miAuto);
         menu.Items.Add(miAlways);
         menu.Items.Add(miOff);
         menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add(miListen);
         menu.Items.Add(miTv);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(miStartup);
@@ -124,6 +135,17 @@ class App
         {
             if (e.Button == MouseButtons.Left) ShowCurrentAsync();
         };
+
+        receiver = new TvReceiver(TvBluetoothName, delegate(TvAudioState st)
+        {
+            listening = st == TvAudioState.Connected;
+            ui.Post(delegate
+            {
+                UpdateMenu();
+                if (st == TvAudioState.NotPaired)
+                    tray.ShowBalloonTip(8000, "BenQ Volumen", "La tele («" + TvBluetoothName + "») no está vinculada por Bluetooth con este PC.", ToolTipIcon.Warning);
+            }, null);
+        });
 
         string host = LoadTvHost();
         if (host != null) UseTv(host);
@@ -149,6 +171,7 @@ class App
         InstallHook();
         if (hook == IntPtr.Zero)
             MessageBox.Show("No se pudo instalar el hook de teclado.", "BenQ Volumen");
+        if (listen) receiver.SetEnabled(true);
     }
 
     void InstallHook()
@@ -183,6 +206,11 @@ class App
         miOff.Checked = mode == Mode.Off;
         var t = tv;
         miTv.Text = t == null ? "Emparejar tele…" : "Emparejar tele… (" + t.Host + (t.Connected ? ", conectada)" : ")");
+        TvAudioState rs = receiver.State;
+        miListen.Checked = receiver.Enabled;
+        miListen.Text = "Escuchar la tele en el PC" + (!receiver.Enabled ? "" :
+            rs == TvAudioState.Connected ? " (conectada; Ctrl + rueda = su volumen)" :
+            rs == TvAudioState.NotPaired ? " (no vinculada por Bluetooth)" : " (conectando…)");
         string state = target == Target.Benq ? "rueda → BenQ" : target == Target.Tv ? "rueda → tele" : "rueda → Windows";
         SetTip("BenQ Volumen (" + state + ")");
     }
@@ -196,7 +224,7 @@ class App
         // Con el audio en la tele se mantiene la conexión abierta, para que la primera
         // pulsación no tenga que esperar al saludo; si falla se reintenta cada 10 s.
         var t = tv;
-        if (mode == Mode.Auto && tvIsDefault && t != null && !t.Connected && DateTime.Now >= tvNextTry)
+        if (((mode == Mode.Auto && tvIsDefault) || listening) && t != null && !t.Connected && DateTime.Now >= tvNextTry)
         {
             tvNextTry = DateTime.Now.AddSeconds(10);
             Interlocked.Exchange(ref connectReq, 1);
@@ -215,15 +243,22 @@ class App
     // ---------- Hook de teclado ----------
     IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
     {
-        if (nCode >= 0 && active)
+        if (nCode >= 0 && (active || listening))
         {
             int vk = Marshal.ReadInt32(lParam);
             if (vk == 0xAD || vk == 0xAE || vk == 0xAF)
             {
+                bool tvPc = listening && (Native.GetAsyncKeyState(0x11 /*VK_CONTROL*/) & 0x8000) != 0;
+                if (!tvPc && !active) return Native.CallNextHookEx(hook, nCode, wParam, lParam);
                 int msg = wParam.ToInt32();
                 if (msg == 0x100 || msg == 0x104) // WM_KEYDOWN / WM_SYSKEYDOWN
                 {
-                    if (vk == 0xAF) Interlocked.Add(ref pending, Step);
+                    if (tvPc)
+                    {
+                        if (vk == 0xAD) Interlocked.Exchange(ref tvPcMuteReq, 1);
+                        else Interlocked.Add(ref tvPcPending, vk == 0xAF ? Step : -Step);
+                    }
+                    else if (vk == 0xAF) Interlocked.Add(ref pending, Step);
                     else if (vk == 0xAE) Interlocked.Add(ref pending, -Step);
                     else Interlocked.Exchange(ref muteReq, 1);
                     signal.Set();
@@ -253,6 +288,15 @@ class App
     {
         if (Interlocked.Exchange(ref connectReq, 0) == 1) EnsureTv();
 
+        bool tvPcMute = Interlocked.Exchange(ref tvPcMuteReq, 0) == 1;
+        int tvPcDelta = Interlocked.Exchange(ref tvPcPending, 0);
+        if (tvPcMute || tvPcDelta != 0)
+        {
+            // Directamente en la tele; sin mando por red emparejado, en el mezclador de Windows.
+            if (tv != null) ApplyTv(tvPcDelta, tvPcMute, false);
+            else ApplyTvPc(tvPcDelta * TvPcStep, tvPcMute);
+        }
+
         bool toggleMute = Interlocked.Exchange(ref muteReq, 0) == 1;
         int delta = Interlocked.Exchange(ref pending, 0);
         bool show = showRequested; showRequested = false;
@@ -260,6 +304,21 @@ class App
 
         if (target == Target.Tv) ApplyTv(delta, toggleMute, show);
         else ApplyBenq(delta, toggleMute);
+    }
+
+    // ---------- Sonido de la tele en el PC (Bluetooth) ----------
+    void ApplyTvPc(int delta, bool toggleMute)
+    {
+        int level; bool muted;
+        if (!TvSession.Adjust(TvBluetoothName, delta, toggleMute, out level, out muted)) return;
+        ui.Post(delegate { osd.ShowValue(level, 100, muted, Screen.PrimaryScreen.WorkingArea, PrimaryScale(), "Tele en el PC"); }, null);
+    }
+
+    static float PrimaryScale()
+    {
+        uint dx, dy;
+        try { if (Native.GetDpiForMonitor(Native.MonitorFromPoint(0, 1 /*DEFAULTTOPRIMARY*/), 0, out dx, out dy) == 0) return dx / 96f; } catch { }
+        return 1f;
     }
 
     // ---------- Tele (Android TV Remote) ----------
@@ -335,7 +394,9 @@ class App
         Rectangle area = tvArea; float sc = tvScale;
         ui.Post(delegate
         {
-            osd.ShowValue(v, m, mu, area, sc, "Altavoz tele");
+            // Escuchándola en el PC, el indicador sale en la pantalla principal y no en la tele.
+            if (listening) osd.ShowValue(v, m, mu, Screen.PrimaryScreen.WorkingArea, PrimaryScale(), "Tele");
+            else osd.ShowValue(v, m, mu, area, sc, "Altavoz tele");
             SetTip("Tele: " + (mu ? "silenciada" : v + " / " + m));
         }, null);
     }
@@ -526,6 +587,7 @@ class App
         if (hook != IntPtr.Zero) Native.UnhookWindowsHookEx(hook);
         var t = tv;
         if (t != null) t.Close();
+        receiver.Close();
         tray.Visible = false;
         tray.Dispose();
         Application.Exit();
@@ -662,6 +724,9 @@ static class AudioDefault
     [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
     class MMDeviceEnumerator { }
 
+    // Windows comparte este objeto en todo el proceso: hay que crearlo siempre con la misma clase.
+    public static object CreateEnumerator() { return new MMDeviceEnumerator(); }
+
     [Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     interface IMMDeviceEnumerator
     {
@@ -765,6 +830,9 @@ static class Native
 
     [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);
     [DllImport("shcore.dll")] public static extern int GetDpiForMonitor(IntPtr hmon, int type, out uint dpiX, out uint dpiY);
+
+    [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vk);
+    [DllImport("user32.dll")] public static extern IntPtr MonitorFromPoint(long pt, uint flags); // pt = POINT (x, y) empaquetado
 
     [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int val, int size);
 }
